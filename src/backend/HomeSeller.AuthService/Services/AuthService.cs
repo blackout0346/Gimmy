@@ -1,25 +1,32 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Text;
-using HomeSeller.Shared;
+﻿using HomeSeller.Shared.CacheHelper;
+using HomeSeller.Shared.EventUser;
 using HomeSellerServer.DTO;
+using HomeSellerServer.Exceptions;
 using HomeSellerServer.Interface;
 using HomeSellerServer.Module;
+using MassTransit;
+using StackExchange.Redis;
 
-
-namespace HomeSellerServer.Service
+namespace HomeSellerServer.Services
 {
     public class AuthService : IAuthService
     {
         private readonly IHashPassword _hashPassword;
         private readonly IUserStore _userStore;
-        private readonly IRabbitMqProducer _rabbitMqProducer;
+        private readonly IPublishEndpoint _publishEndpoint;
+        private readonly ILogger<AuthService> _logger;
 
-        public AuthService(IHashPassword hashPassword, IUserStore userStore, IRabbitMqProducer rabbitMqProducer)
+        private readonly IJwtTokenGenerator _tokenService;
+
+        public AuthService(IHashPassword hashPassword, IUserStore userStore, IPublishEndpoint publishEndpoint,
+            IJwtTokenGenerator tokenService, ILogger<AuthService> logger)
         {
-            _rabbitMqProducer = rabbitMqProducer;
+
+            _logger = logger;
+            _publishEndpoint = publishEndpoint;
             _hashPassword = hashPassword;
             _userStore = userStore;
+            _tokenService = tokenService;
         }
 
         async Task<RegisterResponse> IAuthService.RegisterAsync(RegisterRequest registerRequest)
@@ -27,7 +34,8 @@ namespace HomeSellerServer.Service
             var exists = await _userStore.ExistsByLoginAsync(registerRequest.Login);
             if (exists)
             {
-                throw new Exception("User already exists.");
+                _logger.LogWarning("user already exists.");
+                throw new UserAlreadyExistsException();
             }
 
             var hashpassword = await _hashPassword.HashPasswordAsync(registerRequest.Password);
@@ -35,10 +43,13 @@ namespace HomeSellerServer.Service
             var user = new Users
             {
                 Login = registerRequest.Login,
-                HashPassword = hashpassword
+                HashPassword = hashpassword,
+      
             };
+           
+            
             await _userStore.AddAsync(user);
-            await _rabbitMqProducer.PublishAsync("user.registered", new UserRegisteredEvent
+            await _publishEndpoint.Publish(new UserRegisteredEvent
             {
                 UserId = user.Id,
                 Login = user.Login,
@@ -47,37 +58,49 @@ namespace HomeSellerServer.Service
             {
                 Login = user.Login,
                 UserId = user.Id,
+                Token = _tokenService.GenerateToken(user)
             };
         }
 
         async Task<LoginResponse> IAuthService.LoginAsync(LoginRequest loginRequest)
         {
-            var user = await _userStore.GetByLoginAsync(loginRequest.Login);
+            
+            var user = await _userStore.FindByLoginAsync(loginRequest.Login);
             if (user == null)
             {
-                throw new Exception("User not found.");
+                _logger.LogWarning("Ivalid login or password.");
+                throw new UnauthorizedAccessException("Неверный логин или пароль.");
             }
-
+         
             var hashpaswword = await _hashPassword.VerifyPasswordAsync(loginRequest.Password, user.HashPassword);
 
             if (!hashpaswword)
             {
-                throw new Exception("Invalid login or password.");
+                _logger.LogWarning("Ivalid login or password.");
+                throw new UnauthorizedAccessException("Неверный логин или пароль.");
             }
 
+            await _publishEndpoint.Publish(new UserLoginEvent()
+            {
+                UserId = user.Id,
+                Login = loginRequest.Login,
+            });
+          
             return new LoginResponse
             {
                 Login = user.Login,
                 UserId = user.Id,
+                Token = _tokenService.GenerateToken(user)
             };
         }
 
         public async Task<bool> ChangePasswordAsync(ChangePasswordRequest request)
         {
-            var user = await _userStore.GetByLoginAsync(request.Login);
+            var user = await _userStore.FindByLoginAsync(request.Login);
             if (user == null)
             {
-                throw new Exception("User not found.");
+                _logger.LogWarning("invalid login or password.");
+                return false;
             }
 
 
@@ -85,7 +108,8 @@ namespace HomeSellerServer.Service
                 await _hashPassword.VerifyPasswordAsync(request.CurrentPassword, user.HashPassword);
             if (!isCurrentPasswordValid)
             {
-                throw new Exception("Invalid current password.");
+                _logger.LogWarning("Ivalid current password.");
+                return false;
             }
 
 
@@ -93,7 +117,11 @@ namespace HomeSellerServer.Service
 
 
             await _userStore.UpdateUserAsync(user);
-
+            await _publishEndpoint.Publish(new UserChangePasswordEvent()
+            {
+                UserId = user.Id,
+                Login = user.Login,
+            });
             return true;
         }
 
@@ -104,12 +132,20 @@ namespace HomeSellerServer.Service
             {
                 return false;
             }
+
             var deleted = await _userStore.DeleteUserAsync(user);
             if (!deleted)
             {
                 return false;
             }
-            await _rabbitMqProducer.PublishAsync("user.deleted",new UserDeletedEvent{UserId = userId});
+
+            await _publishEndpoint.Publish(new UserDeletedEvent
+            {
+                Login =  user.Login,
+                UserId = user.Id,
+                
+            });
+           
             return true;
         }
     }
